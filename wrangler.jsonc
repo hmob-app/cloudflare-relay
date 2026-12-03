@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // The Worker's name is also the first label of its workers.dev address:
+  // https://<name>.<your-subdomain>.workers.dev. deploy.sh can override it.
+  "name": "hmob-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-28",
+  "workers_dev": true,
+  "durable_objects": {
+    "bindings": [{ "name": "RELAY", "class_name": "Relay" }]
+  },
+  // The Workers Free plan runs SQLite-backed Durable Objects only.
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Relay"] }],
+  // No request logs are kept. Turn this on only to debug, and remember the
+  // relay already logs nothing but a shortened pair id and a role.
+  "observability": { "enabled": false }
+}

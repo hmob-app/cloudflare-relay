@@ -1,0 +1,193 @@
+// deploy.sh against stand-ins for wrangler and hmob: what it uploads, what it
+// hands to hmob, and that the credential never shows up where it must not.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "deploy.sh");
+
+// wrangler: records argv, keeps the uploaded secret, prints a workers.dev address.
+const FAKE_WRANGLER = `#!/usr/bin/env bash
+set -eu
+S="$FAKE_STATE"
+printf '%s\\n' "$*" >> "$S/argv.log"
+case "$1 \${2:-}" in
+  "secret list")
+    if [ "\${FAKE_LIST_FAIL:-}" = auth ]; then echo "You are not authenticated. Please run wrangler login." >&2; exit 1; fi
+    if [ ! -e "$S/deployed" ]; then echo "✘ [ERROR] This Worker does not exist on your account. [code: 10007]" >&2; exit 1; fi
+    if [ -e "$S/secret.json" ]; then echo '[{"name":"RELAY_TOKEN","type":"secret_text"}]'; else echo '[]'; fi ;;
+  "deploy --name")
+    name="$3"; shift 3
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --secrets-file) cp "$2" "$S/secret.json"; echo "$2" > "$S/secrets-path"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    touch "$S/deployed"
+    echo "Uploaded $name (1.00 sec)"
+    echo "Deployed $name triggers (0.30 sec)"
+    echo "  https://$name.example-sub.workers.dev"
+    echo "Current Version ID: 00000000-0000-0000-0000-000000000000" ;;
+  "delete --name") rm -f "$S/deployed" "$S/secret.json"; echo "Successfully deleted $3" ;;
+  *) echo "unexpected wrangler call: $*" >&2; exit 9 ;;
+esac
+`;
+
+// hmob: \`relay configure\` stores the url and the token from the environment.
+const FAKE_HMOB = `#!/usr/bin/env bash
+set -eu
+S="$FAKE_STATE"
+printf 'hmob %s\\n' "$*" >> "$S/argv.log"
+case "$1 $2" in
+  "relay configure")
+    url="$4"
+    token="\${HMOB_RELAY_TOKEN:-$(cat "$S/hmob-token" 2>/dev/null || true)}"
+    [ -n "$token" ] || { echo "pass --token or set HMOB_RELAY_TOKEN" >&2; exit 2; }
+    printf '%s' "$url" > "$S/hmob-url"; printf '%s' "$token" > "$S/hmob-token"
+    echo "relay configured: $url" ;;
+  "relay status")
+    echo "relay url:   $(cat "$S/hmob-url" 2>/dev/null || echo '(not configured)')"
+    echo "relay token: set" ;;
+  *) exit 9 ;;
+esac
+`;
+
+function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), "hmob-relay-deploy-"));
+  const wrangler = join(dir, "wrangler");
+  const hmob = join(dir, "hmob");
+  writeFileSync(wrangler, FAKE_WRANGLER);
+  writeFileSync(hmob, FAKE_HMOB);
+  chmodSync(wrangler, 0o755);
+  chmodSync(hmob, 0o755);
+  const run = (args, extra = {}) => {
+    const r = spawnSync("bash", [SCRIPT, ...args], {
+      env: { PATH: process.env.PATH, HOME: dir, FAKE_STATE: dir, WRANGLER: wrangler, HMOB: hmob, ...extra },
+      encoding: "utf8",
+    });
+    return { code: r.status, out: r.stdout + r.stderr };
+  };
+  const read = (name) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8") : "");
+  const uploaded = () => JSON.parse(read("secret.json")).RELAY_TOKEN;
+  return { dir, run, read, uploaded, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test("a first deployment generates a credential and hands it to hmob, nowhere else", () => {
+  const f = fixture();
+  try {
+    const r = f.run([]);
+    assert.equal(r.code, 0, r.out);
+    const token = f.uploaded();
+    assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+    assert.equal(f.read("hmob-url"), "wss://hmob-relay.example-sub.workers.dev");
+    assert.equal(f.read("hmob-token"), token);
+    assert.ok(!f.read("argv.log").includes(token), "the credential appeared in a command line");
+    assert.ok(!r.out.includes(token), "the credential was printed");
+    assert.ok(!existsSync(f.read("secrets-path").trim()), "the secrets file was left behind");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a later deployment keeps the credential and the host configuration", () => {
+  const f = fixture();
+  try {
+    assert.equal(f.run([]).code, 0);
+    const token = f.uploaded();
+    const r = f.run([]);
+    assert.equal(r.code, 0, r.out);
+    const deploys = f.read("argv.log").split("\n").filter((l) => l.startsWith("deploy"));
+    assert.equal(deploys.length, 2);
+    assert.ok(!deploys[1].includes("--secrets-file"), "a code update re-uploaded the credential");
+    assert.equal(f.uploaded(), token);
+    assert.equal(f.read("hmob-token"), token);
+    assert.equal(f.read("argv.log").split("\n").filter((l) => l.startsWith("hmob relay configure")).length, 1);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("--rotate issues a new credential and tells the user to re-pair", () => {
+  const f = fixture();
+  try {
+    assert.equal(f.run([]).code, 0);
+    const before = f.uploaded();
+    const r = f.run(["--rotate"]);
+    assert.equal(r.code, 0, r.out);
+    assert.notEqual(f.uploaded(), before);
+    assert.equal(f.read("hmob-token"), f.uploaded());
+    assert.match(r.out, /scan a new QR/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a failure to read the secrets stops before anything is deployed", () => {
+  const f = fixture();
+  try {
+    const r = f.run([], { FAKE_LIST_FAIL: "auth" });
+    assert.equal(r.code, 1);
+    assert.match(r.out, /wrangler login/);
+    assert.ok(!f.read("argv.log").includes("deploy"), "deployed after a failed secret check");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a host set up for another relay is not silently given the wrong credential", () => {
+  const f = fixture();
+  try {
+    assert.equal(f.run([]).code, 0);
+    writeFileSync(join(f.dir, "hmob-url"), "wss://other-relay.example.com/p");
+    const r = f.run([]);
+    assert.equal(r.code, 1);
+    assert.match(r.out, /--rotate/);
+    assert.equal(f.read("hmob-url"), "wss://other-relay.example.com/p");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("--location places the relay, and bad options are refused before any call", () => {
+  const f = fixture();
+  try {
+    assert.equal(f.run(["--location", "apac"]).code, 0);
+    assert.match(f.read("argv.log"), /--var LOCATION_HINT:apac/);
+    for (const args of [["--location", "mars"], ["--name", "Bad_Name"], ["--bogus"]]) {
+      const before = f.read("argv.log");
+      assert.equal(f.run(args).code, 2, args.join(" "));
+      assert.equal(f.read("argv.log"), before);
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("--skip-hmob deploys without touching hmob", () => {
+  const f = fixture();
+  try {
+    const r = f.run(["--skip-hmob", "--name", "my-relay"]);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /wss:\/\/my-relay\.example-sub\.workers\.dev/);
+    assert.equal(f.read("hmob-url"), "");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("--delete removes the Worker", () => {
+  const f = fixture();
+  try {
+    assert.equal(f.run([]).code, 0);
+    const r = f.run(["--delete"]);
+    assert.equal(r.code, 0, r.out);
+    assert.match(f.read("argv.log"), /^delete --name hmob-relay$/m);
+  } finally {
+    f.cleanup();
+  }
+});

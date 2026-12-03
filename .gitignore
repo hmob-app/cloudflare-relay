@@ -1,0 +1,12 @@
+node_modules/
+.wrangler/
+worker-configuration.d.ts
+# Local secrets and machine-specific files
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+*.local.*
+.local.json
+CLAUDE.local.md
+.claude/settings.local.json

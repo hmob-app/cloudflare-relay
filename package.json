@@ -1,0 +1,26 @@
+{
+  "name": "hmob-cloudflare-relay",
+  "private": true,
+  "description": "hmob relay on Cloudflare Workers + Durable Objects: deploy to your own account, free plan",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "types": "wrangler types --include-env=false",
+    "typecheck": "npm run types && tsc -p .",
+    "test": "vitest run && node --test scripts/deploy.test.mjs",
+    "dev": "wrangler dev",
+    "deploy": "bash scripts/deploy.sh"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.10.2",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2",
+    "wrangler": "4.170.0"
+  },
+  "allowScripts": {
+    "workerd@1.20261129.1": true,
+    "esbuild@0.28.2": true
+  }
+}
