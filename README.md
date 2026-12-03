@@ -18,17 +18,22 @@ work with either one unchanged.
 
 ## What it costs
 
-Nothing for one person's use, on the Workers Free plan. A Durable Object on the Free
-plan gets 100,000 requests and 13,000 GB-seconds a day (reset at 00:00 UTC), and:
+Nothing for one person's use, on the Workers Free plan, as Cloudflare prices it
+today. The Worker and the Durable Object are metered separately, each with a daily
+allowance that resets at 00:00 UTC: 100,000 Worker requests, and for Durable Objects
+100,000 requests and 13,000 GB-seconds. Every connection is one Worker request and
+one Durable Object request, and:
 
-- 20 incoming WebSocket messages count as one request; outgoing messages are free;
+- 20 incoming WebSocket messages count as one Durable Object request; outgoing
+  messages are not billed;
 - keep-alives are answered by the runtime itself and do not wake the relay;
 - between messages the relay hibernates and accrues no duration.
 
-Watching an agent for an hour sends roughly 15,000 messages: about 720 requests and
-460 GB-seconds. Eight busy hours a day stay well inside the free limits. If you go
-over, further requests fail until the daily reset; the Workers Paid plan
-($5/month) lifts the limits.
+Watching an agent for an hour sends roughly 15,000 messages: about 750 requests and,
+at most, 460 GB-seconds. Eight busy hours a day stay well inside the free
+allowances. Past an allowance, further requests fail until the daily reset. The
+Workers Paid plan (from $5 a month, usage beyond its included amounts billed on top)
+lifts the daily limits.
 
 ## Deploy
 
@@ -36,7 +41,7 @@ You need Node.js 24, hmob installed on the host, and a Cloudflare account with a
 workers.dev subdomain (the dashboard offers one the first time you open Workers).
 
 ```sh
-git clone <this repository> && cd cloudflare-relay
+git clone https://github.com/hmob-app/cloudflare-relay.git && cd cloudflare-relay
 npx wrangler login                    # once, opens a browser
 scripts/deploy.sh --location apac     # pick the region nearest your host
                                       # add --domain relay.example.com for your own hostname
@@ -50,18 +55,23 @@ configuration. The credential is never printed and never appears on a command li
 
 | Option | Effect |
 |---|---|
-| `--location HINT` | Where the relay lives: `wnam` `enam` `sam` `weur` `eeur` `apac` `oc` `afr` `me`. Put it near your host. Only the first deployment of a name places it. |
-| `--domain HOST` | Serve the relay at your own hostname, in a zone of this Cloudflare account. Cloudflare creates the DNS record and certificate. Pass it again on every later deployment. |
+| `--location HINT` | Where the relay lives: `wnam` `enam` `sam` `weur` `eeur` `apac` `oc` `afr` `me`. Put it near your host. A best-effort hint, used when the Durable Object is first created, at the first connection; later deployments do not move it. |
+| `--domain HOST` | Serve the relay at your own hostname, in a zone of this Cloudflare account. Cloudflare creates the DNS record and certificate. Run it from a terminal: wrangler asks there before it takes over an existing DNS record or another Worker's domain, and the script refuses to run without one. Pass it again on every later deployment. |
 | `--name NAME` | Worker name, the first part of the address. Default `hmob-relay`. |
-| `--rotate` | Issue a new credential. Phones paired before must scan a new QR. |
+| `--rotate` | Issue a new credential and close every connection made with the old one. Restart `hmob relay run`; phones paired before must scan a new QR. |
 | `--skip-hmob` | Deploy without changing the local hmob configuration. |
 | `--delete` | Remove the Worker and the relay state from Cloudflare. |
 
 Run `scripts/deploy.sh` again after pulling a new version: it updates the code and
 keeps the credential.
 
-**Several hosts.** Each host can deploy its own relay under its own `--name`, or
-share one: the relay keeps every paired device in its own room.
+**Several hosts.** Your own hosts can share one relay: it keeps every paired device
+in its own room. Configure the other hosts with the same address and credential
+(`HMOB_RELAY_TOKEN=… hmob relay configure --url wss://…`, the credential passed
+through the environment). Do not share a relay with other people: anyone with the
+credential who learns a pair id can take that seat and cut its device off. They
+still cannot read or forge a frame. Each person deploys their own, or one person
+deploys several under different `--name`s.
 
 ## What the relay can and cannot see
 
@@ -89,8 +99,15 @@ access to your terminal: treat it like a password.
 - **Reach.** `*.workers.dev` addresses are reported to be unreliable from some
   networks, mainland China among them. Deploy with `--domain`, or use another
   relay, if your phone cannot connect.
-- **Restarts.** Deploying a new version restarts the relay; the host and the app
-  reconnect on their own within seconds.
+- **Open to anyone who knows the address.** A request without the credential is
+  refused at once, but still counts as a Worker request: someone who hammers the
+  address can use up the day's free allowance. On your own domain, a Cloudflare
+  rate limiting rule in front of the hostname stops that before the Worker runs.
+- **A credential holder can fill the relay.** Its 64 sockets are shared by everyone
+  with the credential. If it leaks, run `scripts/deploy.sh --rotate`.
+- **Restarts.** A new deployment reaches the relay the next time it hibernates, or
+  when Cloudflare restarts it; open connections usually survive. When the relay
+  does restart, the host and the app reconnect on their own.
 
 ## Development
 
@@ -115,3 +132,7 @@ reaches a command line.
 | `src/relay.ts` | Durable Object: rooms, presence, forwarding |
 | `src/protocol.ts` | Message types, error codes and limits shared with the clients |
 | `scripts/deploy.sh` | Deploy, rotate, delete; configures the local hmob |
+
+## License
+
+[MIT](LICENSE). This repository holds only the relay; hmob itself is not open source.
