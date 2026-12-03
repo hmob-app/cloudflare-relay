@@ -39,6 +39,7 @@ workers.dev subdomain (the dashboard offers one the first time you open Workers)
 git clone <this repository> && cd cloudflare-relay
 npx wrangler login                    # once, opens a browser
 scripts/deploy.sh --location apac     # pick the region nearest your host
+                                      # add --domain relay.example.com for your own hostname
 hmob relay run                        # or: hmob install-service --relay
 hmob pair                             # scan with the app
 ```
@@ -50,6 +51,7 @@ configuration. The credential is never printed and never appears on a command li
 | Option | Effect |
 |---|---|
 | `--location HINT` | Where the relay lives: `wnam` `enam` `sam` `weur` `eeur` `apac` `oc` `afr` `me`. Put it near your host. Only the first deployment of a name places it. |
+| `--domain HOST` | Serve the relay at your own hostname, in a zone of this Cloudflare account. Cloudflare creates the DNS record and certificate. Pass it again on every later deployment. |
 | `--name NAME` | Worker name, the first part of the address. Default `hmob-relay`. |
 | `--rotate` | Issue a new credential. Phones paired before must scan a new QR. |
 | `--skip-hmob` | Deploy without changing the local hmob configuration. |
@@ -85,8 +87,8 @@ access to your terminal: treat it like a password.
 - **One Durable Object per deployment.** It holds at most 64 sockets, plenty for one
   person's devices. Messages are limited to 128 KB, as on the AWS relay.
 - **Reach.** `*.workers.dev` addresses are reported to be unreliable from some
-  networks, mainland China among them. Use a custom domain on the Worker, or
-  another relay, if your phone cannot connect.
+  networks, mainland China among them. Deploy with `--domain`, or use another
+  relay, if your phone cannot connect.
 - **Restarts.** Deploying a new version restarts the relay; the host and the app
   reconnect on their own within seconds.
 
