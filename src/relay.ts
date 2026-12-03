@@ -7,6 +7,11 @@
 // Sockets use the hibernation API: between messages the object can be evicted
 // from memory while the sockets stay open, and each socket's room survives as
 // its attachment. Keep-alives are answered by the runtime without waking it.
+//
+// A socket outlives the credential it was opened with: it stays open across
+// hibernation and, with Cloudflare's default deferred code updates, across a new
+// deployment. So each attachment records which credential admitted it, and a
+// socket admitted by an earlier one is closed the next time the object runs.
 
 import { DurableObject } from "cloudflare:workers";
 import {
@@ -38,14 +43,33 @@ import {
   type Role,
 } from "./protocol";
 
-// What a socket has joined. Null until it joins, and again once it has been
-// displaced, so a displaced socket's late close cannot speak for the room.
+// What a socket has joined. Null while it holds no seat.
 type Seat = { pair: string; role: Role } | null;
 
+// Everything the relay keeps about a socket, in its attachment.
+//   gen      which credential admitted it (see credentialGeneration)
+//   seat     the seat it holds
+//   retired  it was displaced or its peer found it gone: nothing it still sends
+//            counts, so a late join cannot take the seat back from its successor
+type Attachment = { gen: string; seat: Seat; retired?: true };
+
+// Close code for a socket opened with a credential that has since been replaced.
+const CLOSE_POLICY = 1008;
+
 export class Relay extends DurableObject<Env> {
+  private gen = "";
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING_TEXT, PONG_TEXT));
+    // Runs on every start, so after a rotation the sockets of the old credential
+    // are closed before any event is handled.
+    void this.ctx.blockConcurrencyWhile(async () => {
+      this.gen = await credentialGeneration(env.RELAY_TOKEN ?? "");
+      for (const ws of this.ctx.getWebSockets()) {
+        if (attachmentOf(ws)?.gen !== this.gen) this.expire(ws);
+      }
+    });
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -58,13 +82,18 @@ export class Relay extends DurableObject<Env> {
     }
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment(null);
+    server.serializeAttachment({ gen: this.gen, seat: null } satisfies Attachment);
     return new Response(null, { status: 101, webSocket: client });
   }
 
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
-    const size = typeof raw === "string" ? new TextEncoder().encode(raw).length : raw.byteLength;
-    if (size > MAX_MESSAGE_BYTES) {
+    const state = attachmentOf(ws);
+    if (state?.gen !== this.gen) {
+      this.expire(ws);
+      return;
+    }
+    if (state.retired) return;
+    if (tooBig(raw)) {
       // API Gateway closes the connection over this limit; so does this relay.
       this.leave(ws);
       ws.close(CLOSE_TOO_BIG, "message too big");
@@ -106,7 +135,7 @@ export class Relay extends DurableObject<Env> {
       return;
     }
 
-    const seat = seatOf(ws);
+    const seat = state.seat;
     if (kind === PUSH_REGISTER) {
       // Same checks and answers as the AWS relay, but a self-hosted relay has no
       // Apple push key, so registration always reports push as unavailable.
@@ -148,7 +177,7 @@ export class Relay extends DurableObject<Env> {
     }
     if (!send(peer, raw)) {
       // The peer's socket is gone. Drop it, and tell the sender the room is empty.
-      peer.serializeAttachment(null);
+      retire(peer);
       closeQuietly(peer, CLOSE_GOING_AWAY, "gone");
       send(ws, peerStatus(false));
     }
@@ -181,11 +210,11 @@ export class Relay extends DurableObject<Env> {
     for (const other of this.ctx.getWebSockets()) {
       if (other === ws) continue;
       if (holds(seatOf(other), pair, role)) {
-        other.serializeAttachment(null);
+        retire(other);
         closeQuietly(other, CLOSE_GOING_AWAY, "displaced by a newer connection");
       }
     }
-    ws.serializeAttachment({ pair, role } satisfies Seat);
+    ws.serializeAttachment({ gen: this.gen, seat: { pair, role } } satisfies Attachment);
     send(ws, JSON.stringify({ t: "$joined" }));
     const peer = this.holder(pair, otherRole(role));
     if (peer) {
@@ -197,12 +226,20 @@ export class Relay extends DurableObject<Env> {
 
   // Give up this socket's seat and, if it still held one, tell the peer.
   private leave(ws: WebSocket): void {
-    const seat = seatOf(ws);
-    if (!seat) return;
-    ws.serializeAttachment(null);
+    const state = attachmentOf(ws);
+    if (!state?.seat) return;
+    const seat = state.seat;
+    ws.serializeAttachment({ ...state, seat: null } satisfies Attachment);
     const peer = this.holder(seat.pair, otherRole(seat.role));
     if (peer) send(peer, peerStatus(false));
     console.log(`leave pair=${redact(seat.pair)} role=${seat.role}`);
+  }
+
+  // A socket from before a rotation: out of its room, then closed.
+  private expire(ws: WebSocket): void {
+    this.leave(ws);
+    retire(ws);
+    closeQuietly(ws, CLOSE_POLICY, "relay credential changed");
   }
 
   private holder(pair: string, role: Role): WebSocket | null {
@@ -213,8 +250,35 @@ export class Relay extends DurableObject<Env> {
   }
 }
 
+function attachmentOf(ws: WebSocket): Attachment | null {
+  const value = ws.deserializeAttachment() as Attachment | null;
+  // Anything else was written by an earlier version of the relay, which kept no
+  // record of the credential: treated as from an older one.
+  return value && typeof value === "object" && "gen" in value ? value : null;
+}
+
 function seatOf(ws: WebSocket): Seat {
-  return (ws.deserializeAttachment() as Seat) ?? null;
+  return attachmentOf(ws)?.seat ?? null;
+}
+
+function retire(ws: WebSocket): void {
+  ws.serializeAttachment({ gen: attachmentOf(ws)?.gen ?? "", seat: null, retired: true } satisfies Attachment);
+}
+
+// A short, one-way name for the credential, so an attachment can say which one
+// admitted its socket without storing the credential.
+async function credentialGeneration(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`generation:${token}`));
+  return [...new Uint8Array(digest).slice(0, 8)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Whether the message is over MAX_MESSAGE_BYTES of UTF-8, encoding it only when
+// its length cannot decide: a UTF-16 code unit is one to three bytes of UTF-8.
+function tooBig(raw: string | ArrayBuffer): boolean {
+  if (typeof raw !== "string") return raw.byteLength > MAX_MESSAGE_BYTES;
+  if (raw.length > MAX_MESSAGE_BYTES) return true;
+  if (raw.length * 3 <= MAX_MESSAGE_BYTES) return false;
+  return new TextEncoder().encode(raw).length > MAX_MESSAGE_BYTES;
 }
 
 function holds(seat: Seat, pair: string, role: Role): boolean {

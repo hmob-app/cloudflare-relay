@@ -1,6 +1,7 @@
-import { SELF, env, evictDurableObject } from "cloudflare:test";
+import { SELF, env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import worker from "../src/index";
+import type { Relay } from "../src/relay";
 
 const TOKEN = "test-relay-token-0123456789abcdefghijkl";
 let pairCounter = 0;
@@ -91,6 +92,28 @@ async function connect(auth: string | null = `Bearer ${TOKEN}`): Promise<Client>
   const client = new Client(response.webSocket!);
   open.push(client);
   return client;
+}
+
+function relayStub(): DurableObjectStub<Relay> {
+  return env.RELAY.get(env.RELAY.idFromName("relay"));
+}
+
+// The relay's server-side socket that holds a seat.
+function serverSocketOf(state: DurableObjectState, pair: string, role: string): WebSocket {
+  const found = state.getWebSockets().find((ws) => {
+    const a = ws.deserializeAttachment() as { seat?: { pair: string; role: string } | null } | null;
+    return a?.seat?.pair === pair && a.seat.role === role;
+  });
+  if (!found) throw new Error(`no socket holds ${role} of ${pair}`);
+  return found;
+}
+
+// Make a socket look as if an earlier credential had admitted it.
+async function ageCredential(pair: string, role: string): Promise<void> {
+  await runInDurableObject(relayStub(), (_instance, state) => {
+    const ws = serverSocketOf(state, pair, role);
+    ws.serializeAttachment({ ...(ws.deserializeAttachment() as object), gen: "0000000000000000" });
+  });
 }
 
 async function joined(role: "host" | "phone", pair: string): Promise<Client> {
@@ -354,7 +377,70 @@ describe("push", () => {
   });
 });
 
+describe("credential rotation", () => {
+  it("closes a socket admitted by an earlier credential once the relay starts again", async () => {
+    const pair = newPair();
+    const host = await joined("host", pair);
+    const phone = await joined("phone", pair);
+    await host.nextOfType("$peer");
+    await ageCredential(pair, "phone");
+
+    await evictDurableObject(relayStub());
+    host.send({ t: "f", d: "wake the relay" });
+    expect((await phone.waitClosed()).code).toBe(1008);
+    // The host is told, and its own socket, admitted by this credential, stays.
+    expect(await host.next((m) => m.t === "$peer" && m.online === false)).toEqual({ t: "$peer", online: false });
+    expect(host.closed).toBeNull();
+  });
+
+  it("closes such a socket when it sends, and forwards nothing from it", async () => {
+    const pair = newPair();
+    const host = await joined("host", pair);
+    const phone = await joined("phone", pair);
+    await host.nextOfType("$peer");
+    await ageCredential(pair, "phone");
+
+    phone.send({ t: "f", d: "from-the-old-credential" });
+    expect((await phone.waitClosed()).code).toBe(1008);
+    await host.settle();
+    expect(host.messages().some((m) => m.t === "f")).toBe(false);
+  });
+});
+
+describe("displaced sockets", () => {
+  it("ignore a join that arrives after the socket was displaced", async () => {
+    const pair = newPair();
+    const host = await joined("host", pair);
+    const newPhone = await joined("phone", pair);
+
+    // A socket in the state displacement leaves it in, whose join was still in
+    // flight: it must not take the seat back from its successor.
+    const late = await connect();
+    await runInDurableObject(relayStub(), (_instance, state) => {
+      for (const ws of state.getWebSockets()) {
+        const a = ws.deserializeAttachment() as { gen: string; seat: unknown; retired?: true } | null;
+        if (a && a.seat === null && !a.retired) ws.serializeAttachment({ ...a, retired: true });
+      }
+    });
+    late.send({ t: "join", role: "phone", pair });
+    await late.settle();
+    expect(late.messages()).toEqual([]);
+
+    host.send({ t: "f", d: "still-the-new-phone" });
+    expect(await newPhone.nextOfType("f")).toEqual({ t: "f", d: "still-the-new-phone" });
+    expect(newPhone.closed).toBeNull();
+  });
+});
+
 describe("hibernation", () => {
+  it("registers the keep-alive with the runtime, which answers it without waking the relay", async () => {
+    await runInDurableObject(relayStub(), (_instance, state) => {
+      const pair = state.getWebSocketAutoResponse();
+      expect(pair?.request).toBe('{"t":"ping"}');
+      expect(pair?.response).toBe('{"t":"$pong"}');
+    });
+  });
+
   it("keeps every room across an eviction, and still answers keep-alives", async () => {
     const pair = newPair();
     const host = await joined("host", pair);

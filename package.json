@@ -2,6 +2,7 @@
   "name": "hmob-cloudflare-relay",
   "private": true,
   "description": "hmob relay on Cloudflare Workers + Durable Objects: deploy to your own account, free plan",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=24"

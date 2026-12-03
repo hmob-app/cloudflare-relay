@@ -18,6 +18,7 @@ printf '%s\\n' "$*" >> "$S/argv.log"
 case "$1 \${2:-}" in
   "secret list")
     if [ "\${FAKE_LIST_FAIL:-}" = auth ]; then echo "You are not authenticated. Please run wrangler login." >&2; exit 1; fi
+    if [ "\${FAKE_LIST_FAIL:-}" = garbage ]; then echo "Something went wrong (not a list)"; exit 0; fi
     # The text wrangler 4 prints for a Worker that does not exist yet.
     if [ ! -e "$S/deployed" ]; then echo "✘ [ERROR] Worker \\"$4\\" not found." >&2; echo "  If this is a new Worker, run 'wrangler deploy' first to create it." >&2; exit 1; fi
     if [ -e "$S/secret.json" ]; then echo '[{"name":"RELAY_TOKEN","type":"secret_text"}]'; else echo '[]'; fi ;;
@@ -26,15 +27,18 @@ case "$1 \${2:-}" in
     while [ $# -gt 0 ]; do
       case "$1" in
         --secrets-file) cp "$2" "$S/secret.json"; echo "$2" > "$S/secrets-path"; shift 2 ;;
+        # Without a terminal the real wrangler takes over a conflicting domain unasked.
+        --domain) [ -t 1 ] || { echo "deployed --domain without a terminal" >&2; exit 9; }; shift 2 ;;
         *) shift ;;
       esac
     done
     touch "$S/deployed"
     echo "Uploaded $name (1.00 sec)"
     echo "Deployed $name triggers (0.30 sec)"
-    echo "  https://$name.example-sub.workers.dev"
+    [ -n "\${FAKE_NO_URL:-}" ] || echo "  https://$name.example-sub.workers.dev"
     echo "Current Version ID: 00000000-0000-0000-0000-000000000000" ;;
-  "delete --name") rm -f "$S/deployed" "$S/secret.json"; echo "Successfully deleted $3" ;;
+  # A declined confirmation: nothing deleted, and still exit 0.
+  "delete --name") [ -n "\${FAKE_DELETE_DECLINE:-}" ] && exit 0; rm -f "$S/deployed" "$S/secret.json"; echo "Successfully deleted $3" ;;
   *) echo "unexpected wrangler call: $*" >&2; exit 9 ;;
 esac
 `;
@@ -66,11 +70,15 @@ function fixture() {
   writeFileSync(hmob, FAKE_HMOB);
   chmodSync(wrangler, 0o755);
   chmodSync(hmob, 0o755);
-  const run = (args, extra = {}) => {
-    const r = spawnSync("bash", [SCRIPT, ...args], {
-      env: { PATH: process.env.PATH, HOME: dir, FAKE_STATE: dir, WRANGLER: wrangler, HMOB: hmob, ...extra },
-      encoding: "utf8",
-    });
+  // `tty`: on a pseudo-terminal, as a person runs it (util-linux script).
+  // `bash`: extra options for bash itself, such as -x.
+  const run = (args, extra = {}, { tty = false, bash = [] } = {}) => {
+    const env = { PATH: process.env.PATH, HOME: dir, FAKE_STATE: dir, WRANGLER: wrangler, HMOB: hmob, ...extra };
+    const argv = ["bash", ...bash, SCRIPT, ...args];
+    const quoted = argv.map((a) => `'${a.replaceAll("'", "'\\''")}'`).join(" ");
+    const r = tty
+      ? spawnSync("script", ["-qefc", quoted, "/dev/null"], { env, encoding: "utf8", input: "" })
+      : spawnSync(argv[0], argv.slice(1), { env, encoding: "utf8" });
     return { code: r.status, out: r.stdout + r.stderr };
   };
   const read = (name) => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8") : "");
@@ -140,6 +148,54 @@ test("a failure to read the secrets stops before anything is deployed", () => {
   }
 });
 
+test("a secret list it cannot read stops the deploy instead of replacing the credential", () => {
+  const f = fixture();
+  try {
+    assert.equal(f.run([]).code, 0);
+    const token = f.uploaded();
+    const r = f.run([], { FAKE_LIST_FAIL: "garbage" });
+    assert.equal(r.code, 1, r.out);
+    assert.equal(f.read("argv.log").split("\n").filter((l) => l.startsWith("deploy")).length, 1);
+    assert.equal(f.uploaded(), token);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a missing hmob is found out before anything is deployed", () => {
+  const f = fixture();
+  try {
+    const r = f.run([], { HMOB: join(f.dir, "no-such-hmob") });
+    assert.equal(r.code, 1);
+    assert.match(r.out, /no hmob found/);
+    assert.ok(!f.read("argv.log").includes("deploy"), "deployed without an hmob to configure");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a deploy whose output names no address says so", () => {
+  const f = fixture();
+  try {
+    const r = f.run([], { FAKE_NO_URL: "1" });
+    assert.equal(r.code, 1);
+    assert.match(r.out, /could not find the workers\.dev address/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("bash -x does not print the credential", () => {
+  const f = fixture();
+  try {
+    const r = f.run([], {}, { bash: ["-x"] });
+    assert.equal(r.code, 0, r.out);
+    assert.ok(!r.out.includes(f.uploaded()), "the credential was traced");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("a host set up for another relay is not silently given the wrong credential", () => {
   const f = fixture();
   try {
@@ -172,12 +228,12 @@ test("--location places the relay, and bad options are refused before any call",
 test("--domain serves the relay at a custom hostname and configures hmob for it", () => {
   const f = fixture();
   try {
-    const r = f.run(["--domain", "relay.example.com"]);
+    const r = f.run(["--domain", "relay.example.com"], {}, { tty: true });
     assert.equal(r.code, 0, r.out);
     assert.match(f.read("argv.log"), /^deploy --name hmob-relay --domain relay\.example\.com /m);
     assert.equal(f.read("hmob-url"), "wss://relay.example.com");
     // Same domain again: a code update that leaves the host alone.
-    assert.equal(f.run(["--domain", "relay.example.com"]).code, 0);
+    assert.equal(f.run(["--domain", "relay.example.com"], {}, { tty: true }).code, 0);
     // Forgetting --domain is caught, with the fix in the message.
     const forgot = f.run([]);
     assert.equal(forgot.code, 1);
@@ -188,11 +244,23 @@ test("--domain serves the relay at a custom hostname and configures hmob for it"
   }
 });
 
+test("--domain refuses to run without a terminal, where wrangler would take over a domain unasked", () => {
+  const f = fixture();
+  try {
+    const r = f.run(["--domain", "relay.example.com"]);
+    assert.equal(r.code, 2);
+    assert.match(r.out, /needs an interactive terminal/);
+    assert.equal(f.read("argv.log"), "");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("--domain refuses anything but a plain hostname", () => {
   const f = fixture();
   try {
     for (const domain of ["https://relay.example.com", "relay.example.com/p", "relay.example.com:443", "Relay.Example.com", "localhost", "-x.example.com"]) {
-      assert.equal(f.run(["--domain", domain]).code, 2, domain);
+      assert.equal(f.run(["--domain", domain], {}, { tty: true }).code, 2, domain);
     }
     assert.equal(f.read("argv.log"), "");
   } finally {
@@ -219,6 +287,18 @@ test("--delete removes the Worker", () => {
     const r = f.run(["--delete"]);
     assert.equal(r.code, 0, r.out);
     assert.match(f.read("argv.log"), /^delete --name hmob-relay$/m);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("--delete does not report success when the deletion was declined", () => {
+  const f = fixture();
+  try {
+    assert.equal(f.run([]).code, 0);
+    const r = f.run(["--delete"], { FAKE_DELETE_DECLINE: "1" });
+    assert.equal(r.code, 1);
+    assert.match(r.out, /was not deleted/);
   } finally {
     f.cleanup();
   }

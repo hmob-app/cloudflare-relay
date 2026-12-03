@@ -8,11 +8,14 @@
 #   --name NAME       Worker name, also the first label of its address (default hmob-relay)
 #   --domain HOST     serve the relay at HOST, a hostname in a zone of this account
 #                     (e.g. relay.example.com); Cloudflare creates its DNS record
-#                     and certificate. Pass it on every later deployment too.
+#                     and certificate. Pass it on every later deployment too. Needs
+#                     a terminal, so wrangler can ask before it takes over a DNS
+#                     record or another Worker's domain.
 #   --location HINT   where the relay's Durable Object lives, near your host:
-#                     wnam enam sam weur eeur apac oc afr me. Only the first
-#                     deployment of a Worker name places it.
-#   --rotate          replace the relay credential; every phone must scan a new QR
+#                     wnam enam sam weur eeur apac oc afr me. A best-effort hint,
+#                     used when the object is first created (its first connection).
+#   --rotate          replace the relay credential and close every connection made
+#                     with the old one; every phone must scan a new QR
 #   --skip-hmob       deploy only, do not touch the local hmob configuration
 #   --delete          remove the Worker and its relay state from Cloudflare
 #
@@ -20,6 +23,9 @@
 # uploaded with the Worker from a 0600 file that is deleted afterwards, and handed
 # to hmob through the environment. It never appears in argv or in any output.
 set -euo pipefail
+# This script handles the relay credential: never trace it.
+{ set +x; } 2>/dev/null
+export WRANGLER_LOG_SANITIZE=true
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NAME="hmob-relay"
@@ -58,6 +64,13 @@ case "$LOCATION" in
   ""|wnam|enam|sam|weur|eeur|apac|oc|afr|me) ;;
   *) echo "invalid --location '$LOCATION': one of wnam enam sam weur eeur apac oc afr me" >&2; exit 2 ;;
 esac
+# Without a terminal wrangler does not ask: it points an existing DNS record, or a
+# domain another Worker serves, at this relay.
+if [ -n "$DOMAIN" ] && [ "$DELETE" = false ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
+  echo "--domain needs an interactive terminal, so wrangler can ask before taking over" >&2
+  echo "an existing DNS record or another Worker's domain for $DOMAIN." >&2
+  exit 2
+fi
 
 cd "$HERE"
 if [ -z "${WRANGLER:-}" ]; then
@@ -65,32 +78,53 @@ if [ -z "${WRANGLER:-}" ]; then
   WRANGLER="npx --no-install wrangler"
 fi
 
+# Does the Worker have a credential? Prints "yes", "no" or "missing" (no such
+# Worker), or fails. Only "missing" may lead to a new credential: any other
+# failure (not logged in, network, output it cannot read) must stop the caller, or
+# a transient error would rotate the credential and lock out every paired phone.
+token_state() {
+  local list
+  if ! list="$($WRANGLER secret list --name "$NAME" --format json 2>&1)"; then
+    if printf '%s' "$list" | grep -qE "Worker \"$NAME\" not found|\[code: 10007\]"; then
+      echo missing
+      return 0
+    fi
+    printf '%s\n' "$list" >&2
+    echo "could not read the Worker's secrets; is wrangler logged in (npx wrangler login)?" >&2
+    return 1
+  fi
+  printf '%s' "$list" | node -e '
+    let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
+      let names;
+      try { names = JSON.parse(s.slice(s.indexOf("["))).map((x) => x.name); }
+      catch { console.error("could not read the secret list wrangler printed"); process.exit(1); }
+      console.log(names.includes("RELAY_TOKEN") ? "yes" : "no");
+    });'
+}
+
 if [ "$DELETE" = true ]; then
   echo "→ deleting Worker $NAME and its relay state"
   $WRANGLER delete --name "$NAME"
+  # wrangler exits 0 when its confirmation is declined, too.
+  if [ "$(token_state)" != missing ]; then
+    echo "Worker $NAME was not deleted." >&2
+    exit 1
+  fi
   echo "Done. Phones paired through this relay can no longer connect; run hmob pair --direct, or deploy again."
   exit 0
 fi
 
-# Is there already a credential? Then a plain deploy updates the code and keeps it.
-# Only "no such Worker" means a first deployment: any other failure (not logged
-# in, network) must stop here, or a transient error would rotate the credential
-# and lock out every paired phone.
-HAS_TOKEN=false
-if LIST="$($WRANGLER secret list --name "$NAME" --format json 2>&1)"; then
-  if printf '%s' "$LIST" | node -e '
-    let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
-      const json = s.slice(s.indexOf("["));
-      try { process.exit(JSON.parse(json).some((x) => x.name === "RELAY_TOKEN") ? 0 : 1); }
-      catch { process.exit(1); }
-    });'; then
-    HAS_TOKEN=true
+# hmob is needed after the deploy; find it before anything changes remotely.
+if [ "$SKIP_HMOB" = false ]; then
+  HMOB_CMD="${HMOB:-$(command -v hmob || echo "$HOME/.local/bin/hmob")}"
+  if [ ! -x "$HMOB_CMD" ]; then
+    echo "no hmob found (set HMOB=/path/to/hmob, or pass --skip-hmob)." >&2
+    exit 1
   fi
-elif ! printf '%s' "$LIST" | grep -qE 'Worker "[^"]*" not found|does not exist|10007'; then
-  printf '%s\n' "$LIST" >&2
-  echo "could not read the Worker's secrets; is wrangler logged in (npx wrangler login)?" >&2
-  exit 1
 fi
+
+# A plain deploy updates the code and keeps the credential.
+TOKEN_STATE="$(token_state)"
 
 NEW_TOKEN=false
 DEPLOY_ARGS=(deploy --name "$NAME")
@@ -99,7 +133,7 @@ DEPLOY_ARGS=(deploy --name "$NAME")
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-if [ "$HAS_TOKEN" = false ] || [ "$ROTATE" = true ]; then
+if [ "$TOKEN_STATE" != yes ] || [ "$ROTATE" = true ]; then
   NEW_TOKEN=true
   (
     umask 077
@@ -113,13 +147,14 @@ if [ "$HAS_TOKEN" = false ] || [ "$ROTATE" = true ]; then
 fi
 
 echo "→ deploying Worker $NAME"
-OUTPUT="$($WRANGLER "${DEPLOY_ARGS[@]}" 2>&1)" || { printf '%s\n' "$OUTPUT" >&2; exit 1; }
-printf '%s\n' "$OUTPUT" | grep -vi 'secret' || true
-
 if [ -n "$DOMAIN" ]; then
+  # On the terminal, so wrangler's questions about the domain reach the user.
+  $WRANGLER "${DEPLOY_ARGS[@]}"
   HOST="$DOMAIN"
 else
-  HOST="$(printf '%s\n' "$OUTPUT" | grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' | head -n1 | sed 's#^https://##')"
+  OUTPUT="$($WRANGLER "${DEPLOY_ARGS[@]}" 2>&1)" || { printf '%s\n' "$OUTPUT" >&2; exit 1; }
+  printf '%s\n' "$OUTPUT"
+  HOST="$(printf '%s\n' "$OUTPUT" | grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' | head -n1 | sed 's#^https://##' || true)"
 fi
 if [ -z "$HOST" ]; then
   echo "could not find the workers.dev address in the deploy output." >&2
@@ -132,13 +167,6 @@ if [ "$SKIP_HMOB" = true ]; then
   echo "relay: $URL"
   [ "$NEW_TOKEN" = true ] && echo "The new credential was not stored anywhere else; deploy again with --rotate to configure a host."
   exit 0
-fi
-
-HMOB_CMD="${HMOB:-$(command -v hmob || echo "$HOME/.local/bin/hmob")}"
-if [ ! -x "$HMOB_CMD" ]; then
-  echo "relay deployed at $URL, but no hmob was found (set HMOB=/path/to/hmob)." >&2
-  [ "$NEW_TOKEN" = true ] && echo "Install hmob, then run this again with --rotate." >&2
-  exit 1
 fi
 
 if [ "$NEW_TOKEN" = true ]; then
@@ -169,5 +197,7 @@ Next:
 EOF
 if [ "$ROTATE" = true ]; then
   echo
-  echo "The credential changed: phones paired before must scan a new QR from hmob pair."
+  echo "The credential changed: connections made with the old one are closed. Restart"
+  echo "hmob relay run (systemctl --user restart hmob-relay, if it runs as a service),"
+  echo "and phones paired before must scan a new QR from hmob pair."
 fi
