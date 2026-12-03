@@ -5,9 +5,7 @@
 // request without it costs one Worker invocation and nothing else.
 
 export { Relay } from "./relay";
-
-// The shortest credential accepted. deploy.sh generates 43 characters.
-const MIN_TOKEN_LENGTH = 32;
+import { MIN_TOKEN_LENGTH, credentialMatches } from "./auth";
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -30,13 +28,3 @@ export default {
     return stub.fetch(request);
   },
 } satisfies ExportedHandler<Env>;
-
-// Constant time, and over digests so the comparison does not reveal the length.
-async function credentialMatches(presented: string | null, token: string): Promise<boolean> {
-  const encoder = new TextEncoder();
-  const [a, b] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(presented ?? "")),
-    crypto.subtle.digest("SHA-256", encoder.encode(`Bearer ${token}`)),
-  ]);
-  return crypto.subtle.timingSafeEqual(a, b);
-}
