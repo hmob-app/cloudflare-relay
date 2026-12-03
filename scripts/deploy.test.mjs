@@ -130,7 +130,20 @@ test("--rotate issues a new credential and tells the user to re-pair", () => {
     assert.equal(r.code, 0, r.out);
     assert.notEqual(f.uploaded(), before);
     assert.equal(f.read("hmob-token"), f.uploaded());
-    assert.match(r.out, /scan a new QR/);
+    assert.match(r.out, /hmob install-service --relay/);
+    assert.match(r.out, /pair every phone again with hmob add/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a deployment points to hmob add as the next step", () => {
+  const f = fixture();
+  try {
+    const r = f.run([]);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /hmob add "My phone"/);
+    assert.doesNotMatch(r.out, /hmob pair/);
   } finally {
     f.cleanup();
   }

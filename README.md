@@ -42,12 +42,16 @@ workers.dev subdomain (the dashboard offers one the first time you open Workers)
 
 ```sh
 git clone https://github.com/hmob-app/cloudflare-relay.git && cd cloudflare-relay
-npx wrangler login                    # once, opens a browser
+npx wrangler login                    # once, opens a browser; over SSH add --device
 scripts/deploy.sh --location apac     # pick the region nearest your host
                                       # add --domain relay.example.com for your own hostname
-hmob relay run                        # or: hmob install-service --relay
-hmob pair                             # scan with the app
+hmob add "My phone"                   # scan the QR with the app
 ```
+
+`hmob add` shows the QR and, the first time, installs the relay bridge as a service
+that starts at boot (launchd on macOS, a systemd user unit on Linux). Run it again
+for each phone or iPad; the running bridge picks the new device up within seconds.
+`hmob devices` lists them and `hmob devices --revoke <id>` unpairs one.
 
 `deploy.sh` generates the relay credential, uploads it with the Worker as a
 Cloudflare secret, and stores the address and credential in the host's hmob
@@ -58,7 +62,7 @@ configuration. The credential is never printed and never appears on a command li
 | `--location HINT` | Where the relay lives: `wnam` `enam` `sam` `weur` `eeur` `apac` `oc` `afr` `me`. Put it near your host. A best-effort hint, used when the Durable Object is first created, at the first connection; later deployments do not move it. |
 | `--domain HOST` | Serve the relay at your own hostname, in a zone of this Cloudflare account. Cloudflare creates the DNS record and certificate. Run it from a terminal: wrangler asks there before it takes over an existing DNS record or another Worker's domain, and the script refuses to run without one. Pass it again on every later deployment. |
 | `--name NAME` | Worker name, the first part of the address. Default `hmob-relay`. |
-| `--rotate` | Issue a new credential and close every connection made with the old one. Restart `hmob relay run`; phones paired before must scan a new QR. |
+| `--rotate` | Issue a new credential and close every connection made with the old one. Restart the bridge with `hmob install-service --relay`, then pair every phone again with `hmob add`. |
 | `--skip-hmob` | Deploy without changing the local hmob configuration. |
 | `--delete` | Remove the Worker and the relay state from Cloudflare. |
 

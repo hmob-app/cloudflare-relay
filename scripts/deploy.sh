@@ -191,13 +191,11 @@ fi
 cat <<EOF
 
 Next:
-  hmob relay run                  # dial out and stay connected (no inbound ports)
-  hmob install-service --relay    # or keep it running as a service
-  hmob pair                       # the QR now carries the relay address
+  hmob add "My phone"             # shows the QR and starts the relay service at boot
 EOF
 if [ "$ROTATE" = true ]; then
   echo
   echo "The credential changed: connections made with the old one are closed. Restart"
-  echo "hmob relay run (systemctl --user restart hmob-relay, if it runs as a service),"
-  echo "and phones paired before must scan a new QR from hmob pair."
+  echo "the relay service with hmob install-service --relay (or restart hmob relay run),"
+  echo "and pair every phone again with hmob add."
 fi
