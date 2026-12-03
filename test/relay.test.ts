@@ -378,6 +378,21 @@ describe("push", () => {
 });
 
 describe("credential rotation", () => {
+  it("is checked again by the relay itself, which a Worker on an older version may reach", async () => {
+    // The status of a direct upgrade request to the Durable Object. The body is
+    // read, or the unfinished response would keep the object from being evicted.
+    const upgrade = async (auth?: string) => {
+      const response = await relayStub().fetch("https://relay.test/", {
+        headers: { Upgrade: "websocket", ...(auth ? { Authorization: auth } : {}) },
+      });
+      await response.text();
+      return response.status;
+    };
+    expect(await upgrade()).toBe(401);
+    expect(await upgrade("Bearer an-older-credential-0123456789abcdef")).toBe(401);
+    // The right credential is let through, by every test that connects.
+  });
+
   it("closes a socket admitted by an earlier credential once the relay starts again", async () => {
     const pair = newPair();
     const host = await joined("host", pair);

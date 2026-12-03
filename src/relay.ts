@@ -42,6 +42,7 @@ import {
   redact,
   type Role,
 } from "./protocol";
+import { MIN_TOKEN_LENGTH, credentialMatches } from "./auth";
 
 // What a socket has joined. Null while it holds no seat.
 type Seat = { pair: string; role: Role } | null;
@@ -75,6 +76,11 @@ export class Relay extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("websocket only", { status: 426 });
+    }
+    // The credential this object runs with is the one the socket is recorded under.
+    const token = this.env.RELAY_TOKEN ?? "";
+    if (token.length < MIN_TOKEN_LENGTH || !(await credentialMatches(request.headers.get("Authorization"), token))) {
+      return new Response("unauthorized", { status: 401 });
     }
     if (this.ctx.getWebSockets().length >= MAX_SOCKETS) {
       console.log("connect refused: too many open sockets");
