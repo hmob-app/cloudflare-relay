@@ -18,7 +18,8 @@ printf '%s\\n' "$*" >> "$S/argv.log"
 case "$1 \${2:-}" in
   "secret list")
     if [ "\${FAKE_LIST_FAIL:-}" = auth ]; then echo "You are not authenticated. Please run wrangler login." >&2; exit 1; fi
-    if [ ! -e "$S/deployed" ]; then echo "✘ [ERROR] This Worker does not exist on your account. [code: 10007]" >&2; exit 1; fi
+    # The text wrangler 4 prints for a Worker that does not exist yet.
+    if [ ! -e "$S/deployed" ]; then echo "✘ [ERROR] Worker \\"$4\\" not found." >&2; echo "  If this is a new Worker, run 'wrangler deploy' first to create it." >&2; exit 1; fi
     if [ -e "$S/secret.json" ]; then echo '[{"name":"RELAY_TOKEN","type":"secret_text"}]'; else echo '[]'; fi ;;
   "deploy --name")
     name="$3"; shift 3
@@ -163,6 +164,37 @@ test("--location places the relay, and bad options are refused before any call",
       assert.equal(f.run(args).code, 2, args.join(" "));
       assert.equal(f.read("argv.log"), before);
     }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("--domain serves the relay at a custom hostname and configures hmob for it", () => {
+  const f = fixture();
+  try {
+    const r = f.run(["--domain", "relay.example.com"]);
+    assert.equal(r.code, 0, r.out);
+    assert.match(f.read("argv.log"), /^deploy --name hmob-relay --domain relay\.example\.com /m);
+    assert.equal(f.read("hmob-url"), "wss://relay.example.com");
+    // Same domain again: a code update that leaves the host alone.
+    assert.equal(f.run(["--domain", "relay.example.com"]).code, 0);
+    // Forgetting --domain is caught, with the fix in the message.
+    const forgot = f.run([]);
+    assert.equal(forgot.code, 1);
+    assert.match(forgot.out, /pass --domain relay\.example\.com again/);
+    assert.equal(f.read("hmob-url"), "wss://relay.example.com");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("--domain refuses anything but a plain hostname", () => {
+  const f = fixture();
+  try {
+    for (const domain of ["https://relay.example.com", "relay.example.com/p", "relay.example.com:443", "Relay.Example.com", "localhost", "-x.example.com"]) {
+      assert.equal(f.run(["--domain", domain]).code, 2, domain);
+    }
+    assert.equal(f.read("argv.log"), "");
   } finally {
     f.cleanup();
   }

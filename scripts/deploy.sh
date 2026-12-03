@@ -2,10 +2,13 @@
 # Deploy the hmob relay to your own Cloudflare account, then point this host's
 # hmob at it.
 #
-#   scripts/deploy.sh [--name NAME] [--location HINT] [--rotate] [--skip-hmob]
+#   scripts/deploy.sh [--name NAME] [--domain HOST] [--location HINT] [--rotate] [--skip-hmob]
 #   scripts/deploy.sh --delete [--name NAME]
 #
 #   --name NAME       Worker name, also the first label of its address (default hmob-relay)
+#   --domain HOST     serve the relay at HOST, a hostname in a zone of this account
+#                     (e.g. relay.example.com); Cloudflare creates its DNS record
+#                     and certificate. Pass it on every later deployment too.
 #   --location HINT   where the relay's Durable Object lives, near your host:
 #                     wnam enam sam weur eeur apac oc afr me. Only the first
 #                     deployment of a Worker name places it.
@@ -21,6 +24,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NAME="hmob-relay"
 LOCATION=""
+DOMAIN=""
 ROTATE=false
 SKIP_HMOB=false
 DELETE=false
@@ -30,6 +34,7 @@ usage() { sed -n '2,/^[^#]/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) NAME="${2:?--name needs a value}"; shift 2 ;;
+    --domain) DOMAIN="${2:?--domain needs a value}"; shift 2 ;;
     --location) LOCATION="${2:?--location needs a value}"; shift 2 ;;
     --rotate) ROTATE=true; shift ;;
     --skip-hmob) SKIP_HMOB=true; shift ;;
@@ -42,6 +47,11 @@ done
 # Worker names: lower-case letters, digits and dashes, at most 63 characters.
 if ! [[ "$NAME" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
   echo "invalid --name '$NAME': use lower-case letters, digits and dashes" >&2
+  exit 2
+fi
+# A plain hostname: labels of letters, digits and dashes, no scheme, port or path.
+if [ -n "$DOMAIN" ] && ! [[ "$DOMAIN" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]; then
+  echo "invalid --domain '$DOMAIN': give a lower-case hostname such as relay.example.com" >&2
   exit 2
 fi
 case "$LOCATION" in
@@ -76,7 +86,7 @@ if LIST="$($WRANGLER secret list --name "$NAME" --format json 2>&1)"; then
     });'; then
     HAS_TOKEN=true
   fi
-elif ! printf '%s' "$LIST" | grep -qE '10007|does not exist'; then
+elif ! printf '%s' "$LIST" | grep -qE 'Worker "[^"]*" not found|does not exist|10007'; then
   printf '%s\n' "$LIST" >&2
   echo "could not read the Worker's secrets; is wrangler logged in (npx wrangler login)?" >&2
   exit 1
@@ -84,6 +94,7 @@ fi
 
 NEW_TOKEN=false
 DEPLOY_ARGS=(deploy --name "$NAME")
+[ -n "$DOMAIN" ] && DEPLOY_ARGS+=(--domain "$DOMAIN")
 [ -n "$LOCATION" ] && DEPLOY_ARGS+=(--var "LOCATION_HINT:$LOCATION")
 
 WORK="$(mktemp -d)"
@@ -105,7 +116,11 @@ echo "→ deploying Worker $NAME"
 OUTPUT="$($WRANGLER "${DEPLOY_ARGS[@]}" 2>&1)" || { printf '%s\n' "$OUTPUT" >&2; exit 1; }
 printf '%s\n' "$OUTPUT" | grep -vi 'secret' || true
 
-HOST="$(printf '%s\n' "$OUTPUT" | grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' | head -n1 | sed 's#^https://##')"
+if [ -n "$DOMAIN" ]; then
+  HOST="$DOMAIN"
+else
+  HOST="$(printf '%s\n' "$OUTPUT" | grep -oE 'https://[A-Za-z0-9.-]+\.workers\.dev' | head -n1 | sed 's#^https://##')"
+fi
 if [ -z "$HOST" ]; then
   echo "could not find the workers.dev address in the deploy output." >&2
   echo "Is workers_dev enabled, and is a workers.dev subdomain registered for this account?" >&2
@@ -138,6 +153,7 @@ else
   CURRENT="$("$HMOB_CMD" relay status 2>/dev/null | sed -n 's/^relay url: *//p' | head -n1)"
   if [ "$CURRENT" != "$URL" ]; then
     echo "This host is configured for ${CURRENT:-no relay}, and its credential is not this relay's." >&2
+    [ -z "$DOMAIN" ] && [ -n "$CURRENT" ] && echo "If that is this relay at its custom domain, pass --domain ${CURRENT#wss://} again." >&2
     echo "Run again with --rotate to issue a new credential (phones paired through $URL need a new QR)." >&2
     exit 1
   fi
