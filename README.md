@@ -1,6 +1,6 @@
 # hmob relay for Cloudflare
 
-A relay for [hmob](https://hmob-app.github.io/) that you deploy to your own
+A relay for [hmob](https://hmob.app/) that you deploy to your own
 Cloudflare account, on the Workers Free plan. With it your host needs no open
 port, no VPN and no Tailscale: the host and the phone both dial out to the relay,
 and the relay passes their messages along.
